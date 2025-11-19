@@ -2,11 +2,13 @@ import numpy as np
 import cv2
 from scipy.io import loadmat
 import open3d as o3d
+import matplotlib.pyplot as plt
 
 
 # ============== NORMALIZATION (Hartley-style) ===================
 
 def normalize_points_2d(x):
+    """Normalize 2D points for numerical stability in DLT."""
     x = np.asarray(x, dtype=np.float64)
     mean = x.mean(axis=0)
     x_centered = x - mean
@@ -24,12 +26,13 @@ def normalize_points_2d(x):
         [0, 0, 1]
     ], dtype=np.float64)
 
-    x_h = np.hstack([x, np.ones((x.shape[0], 1))])  # N x 3
+    x_h = np.hstack([x, np.ones((x.shape[0], 1))])
     x_h_norm = (T @ x_h.T).T
     return x_h_norm[:, :2], T
 
 
 def normalize_points_3d(X):
+    """Normalize 3D points for numerical stability in DLT."""
     X = np.asarray(X, dtype=np.float64)
     mean = X.mean(axis=0)
     X_centered = X - mean
@@ -48,7 +51,7 @@ def normalize_points_3d(X):
         [0, 0, 0, 1]
     ], dtype=np.float64)
 
-    X_h = np.hstack([X, np.ones((X.shape[0], 1))])  # N x 4
+    X_h = np.hstack([X, np.ones((X.shape[0], 1))])
     X_h_norm = (T @ X_h.T).T
     return X_h_norm[:, :3], T
 
@@ -56,54 +59,61 @@ def normalize_points_3d(X):
 # ============== DLT: P from 3D–2D (with normalization) =========
 
 def dlt_calibration(world_points, image_points):
+    """Direct Linear Transform for camera calibration."""
     N = world_points.shape[0]
+    
+    if N < 6:
+        raise ValueError(f"Need at least 6 points for DLT, got {N}")
 
+    # Normalize points
     Xn, T_X = normalize_points_3d(world_points)
     xn, T_x = normalize_points_2d(image_points)
 
+    # Build matrix A
     A = np.zeros((2 * N, 12), dtype=np.float64)
 
     for i in range(N):
         X, Y, Z = Xn[i]
         u, v = xn[i]
-
         A[2 * i] = [X, Y, Z, 1, 0, 0, 0, 0, -u * X, -u * Y, -u * Z, -u]
         A[2 * i + 1] = [0, 0, 0, 0, X, Y, Z, 1, -v * X, -v * Y, -v * Z, -v]
 
-    # Solve A p = 0 with SVD: p is last row of V^T
+    # Solve using SVD
     _, _, Vt = np.linalg.svd(A)
     p = Vt[-1, :]
-    Pn = p.reshape(3, 4)  # normalized P
+    Pn = p.reshape(3, 4)
 
-    # Undo normalization: x = T_x^{-1} Pn T_X
+    # Denormalize
     T_x_inv = np.linalg.inv(T_x)
     P = T_x_inv @ Pn @ T_X
-
-    # normalize so that P[2,3] = 1 (or any non-zero)
-    # P = P / P[-1, -1]
 
     return P
 
 
-# ============== Decompose P = K [R | t] via QR(inv(M)) =========
+# ============== Decompose P = K [R | t] via QR ================
 
 def decompose_P(P):
+    """Decompose projection matrix using QR decomposition."""
     M = P[:, :3]
     p4 = P[:, 3]
 
     Minv = np.linalg.inv(M)
-    Q, Rq = np.linalg.qr(Minv)  # Minv = Q Rq
+    Q, Rq = np.linalg.qr(Minv)
+    
     K = np.linalg.inv(Rq)
     R = np.linalg.inv(Q)
 
+    # Ensure positive diagonal in K
     diag_sign = np.sign(np.diag(K))
     diag_sign[diag_sign == 0] = 1.0
     D = np.diag(diag_sign)
     K = K @ D
     R = np.linalg.inv(D) @ R
 
+    # Normalize K
     K = K / K[2, 2]
 
+    # Ensure det(R) = 1
     if np.linalg.det(R) < 0:
         R = -R
         p4 = -p4
@@ -113,13 +123,10 @@ def decompose_P(P):
     return K, R, t
 
 
-# ============== Utility: robust conversion to uint8 ============
+# ============== Utility Functions ===============================
 
 def to_uint8_image(im):
-    """
-    Convert a MATLAB-like image (float64 or other) to uint8 [0,255].
-    Handles both [0,1] and [0,255] ranges.
-    """
+    """Convert image to uint8 [0,255]"""
     im = np.asarray(im)
     if im.dtype == np.uint8:
         return im
@@ -127,125 +134,184 @@ def to_uint8_image(im):
     im_min = im.min()
     im_max = im.max()
 
-    if im_max <= 1.0:  # assume [0,1]
+    if im_max <= 1.0:
         im_norm = (im - im_min) / (im_max - im_min + 1e-8)
         im_u8 = (im_norm * 255.0).clip(0, 255).astype(np.uint8)
-    else:  # assume already in [0,255] but float
+    else:
         im_u8 = im.clip(0, 255).astype(np.uint8)
 
     return im_u8
 
 
-# ============== Matching with SIFT + Lowe ratio =================
-
-def get_matches_sift(gray1, gray2, max_matches=500):
-    """
-    gray1, gray2 must be uint8, 2D.
-    """
-   
-    sift = cv2.SIFT_create()
+def get_matches_sift(gray1, gray2, max_matches=1000, ratio_threshold=0.75):
+    """Find SIFT matches using Lowe's ratio test"""
+    sift = cv2.SIFT_create(nfeatures=5000)
     kp1, des1 = sift.detectAndCompute(gray1, None)
     kp2, des2 = sift.detectAndCompute(gray2, None)
 
-    if des1 is None or des2 is None:
-        raise RuntimeError("SIFT failed to detect features/descriptors.")
+    if des1 is None or des2 is None or len(des1) < 2 or len(des2) < 2:
+        raise RuntimeError("SIFT failed to detect sufficient features")
 
-    bf = cv2.BFMatcher(cv2.NORM_L2)
-    knn = bf.knnMatch(des1, des2, k=2)
+    FLANN_INDEX_KDTREE = 1
+    index_params = dict(algorithm=FLANN_INDEX_KDTREE, trees=5)
+    search_params = dict(checks=50)
+    flann = cv2.FlannBasedMatcher(index_params, search_params)
+    
+    matches = flann.knnMatch(des1, des2, k=2)
 
     good = []
-    for m, n in knn:
-        if m.distance < 0.5 * n.distance: # fine tune the value to restrict to better correspondences
-            good.append(m)
+    for match_pair in matches:
+        if len(match_pair) == 2:
+            m, n = match_pair
+            if m.distance < ratio_threshold * n.distance:
+                good.append(m)
 
     good = sorted(good, key=lambda m: m.distance)
     if len(good) > max_matches:
         good = good[:max_matches]
 
-    print(f"Total raw matches: {len(knn)}, good (ratio) matches: {len(good)}")
+    print(f"SIFT keypoints: img1={len(kp1)}, img2={len(kp2)}")
+    print(f"Matches: total={len(matches)}, after ratio test={len(good)}")
     return kp1, kp2, good
 
 
-# ============== MAIN ===========================================
+def visualize_matches(img1, img2, kp1, kp2, matches, inlier_mask=None, filename='matches.png'):
+    """Visualize feature matches between two images"""
+    if img1.ndim == 2:
+        img1_rgb = cv2.cvtColor(img1, cv2.COLOR_GRAY2RGB)
+    else:
+        img1_rgb = img1.copy()
+    
+    if img2.ndim == 2:
+        img2_rgb = cv2.cvtColor(img2, cv2.COLOR_GRAY2RGB)
+    else:
+        img2_rgb = img2.copy()
+    
+    if inlier_mask is not None:
+        inlier_matches = [m for i, m in enumerate(matches) if inlier_mask[i]]
+        outlier_matches = [m for i, m in enumerate(matches) if not inlier_mask[i]]
+        
+        img_matches = cv2.drawMatches(
+            img1_rgb, kp1, img2_rgb, kp2, outlier_matches, None,
+            matchColor=(255, 0, 0), singlePointColor=(255, 0, 0),
+            flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS
+        )
+        
+        img_matches = cv2.drawMatches(
+            img1_rgb, kp1, img2_rgb, kp2, inlier_matches, img_matches,
+            matchColor=(0, 255, 0), singlePointColor=(0, 255, 0),
+            flags=cv2.DrawMatchesFlags_DRAW_OVER_OUTIMG
+        )
+        
+        title = f'Matches: {len(inlier_matches)} inliers (green) + {len(outlier_matches)} outliers (red)'
+    else:
+        img_matches = cv2.drawMatches(
+            img1_rgb, kp1, img2_rgb, kp2, matches, None,
+            matchColor=(0, 255, 0), singlePointColor=(255, 0, 0),
+            flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS
+        )
+        title = f'All {len(matches)} matches'
+    
+    plt.figure(figsize=(20, 10))
+    plt.imshow(img_matches)
+    plt.title(title, fontsize=16)
+    plt.axis('off')
+    plt.tight_layout()
+    plt.savefig(filename, dpi=150, bbox_inches='tight')
+    print(f"Saved match visualization to {filename}")
+    plt.close()
+
+
+def create_camera_frustum(K, R, t, scale=0.3, color=[1, 0, 0]):
+    """Create camera frustum for visualization"""
+    C = -R.T @ t
+    
+    w, h = 2.0, 2.0
+    corners_img = np.array([
+        [0, 0, 1], [w, 0, 1], [w, h, 1], [0, h, 1]
+    ]).T
+    
+    corners_cam = scale * np.linalg.inv(K) @ corners_img
+    corners_world = (R.T @ (corners_cam - t.reshape(3, 1))).T
+    
+    lines = [
+        [0, 1], [1, 2], [2, 3], [3, 0],
+        [4, 5], [5, 6], [6, 7], [7, 4],
+    ]
+    
+    points = np.vstack([
+        corners_world,
+        corners_world + scale * (corners_world - C),
+    ])
+    
+    for i in range(4):
+        lines.append([8, i])
+    
+    points = np.vstack([points, C.reshape(1, 3)])
+    
+    line_set = o3d.geometry.LineSet()
+    line_set.points = o3d.utility.Vector3dVector(points)
+    line_set.lines = o3d.utility.Vector2iVector(lines)
+    line_set.colors = o3d.utility.Vector3dVector([color for _ in range(len(lines))])
+    
+    return line_set
+
+
 
 def main():
+    
     # 1) LOAD DATA
+    print("\n[1] Loading data...")
     data = loadmat('cams_info.mat', squeeze_me=True, struct_as_record=False)
     cams = data['cams_info']
 
     cam1 = cams[0]
     cam2 = cams[1]
 
-    img1 = cam1.rgb          # HxW or HxWx3
-    depth1 = cam1.depth      # HxW
-    img2 = cam2.rgb
+    img1 = np.asarray(cam1.rgb)
+    depth1 = np.asarray(cam1.depth, dtype=np.float64)
+    img2 = np.asarray(cam2.rgb)
 
     f1 = float(cam1.focal_lenght)
     f2 = float(cam2.focal_lenght)
 
-    # Convert to numpy arrays
-    img1 = np.asarray(img1)
-    img2 = np.asarray(img2)
-    depth1 = np.asarray(depth1, dtype=np.float64)
-
-    # Convert images to uint8 properly
     img1_u8 = to_uint8_image(img1)
     img2_u8 = to_uint8_image(img2)
 
-    print("img1 shape:", img1.shape)
-    print("img2 shape:", img2.shape)
-    print("depth1 shape:", depth1.shape)
-    print("dtype img1_u8:", img1_u8.dtype, "dtype img2_u8:", img2_u8.dtype)
-    print("f1, f2:", f1, f2)
-
-    # 2) BUILD K1, K2 
     H1, W1 = depth1.shape
     H2, W2 = img2_u8.shape[:2]
 
-    fx1 = f1
-    fy1 = f1
+    print(f"  Image 1: {img1.shape}, Depth: {depth1.shape}")
+    print(f"  Image 2: {img2.shape}")
+
+    # 2) BUILD INTRINSIC MATRICES
+    print("\n[2] Building intrinsic matrices...")
+    fx1, fy1 = f1, f1
     cx1 = (W1 - 1) / 2.0
     cy1 = (H1 - 1) / 2.0
 
-    fx2 = f2
-    fy2 = f2
+    fx2, fy2 = f2, f2
     cx2 = (W2 - 1) / 2.0
     cy2 = (H2 - 1) / 2.0
 
-    K1 = np.array([[fx1, 0,   cx1],
-                   [0,   fy1, cy1],
-                   [0,   0,   1]], dtype=np.float64)
+    K1 = np.array([[fx1, 0, cx1], [0, fy1, cy1], [0, 0, 1]], dtype=np.float64)
+    K2 = np.array([[fx2, 0, cx2], [0, fy2, cy2], [0, 0, 1]], dtype=np.float64)
 
-    K2 = np.array([[fx2, 0,   cx2],
-                   [0,   fy2, cy2],
-                   [0,   0,   1]], dtype=np.float64)
+    # 3) FEATURE MATCHING
+    print("\n[3] Finding SIFT matches...")
+    gray1 = cv2.cvtColor(img1_u8, cv2.COLOR_RGB2GRAY) if img1_u8.ndim == 3 else img1_u8.copy()
+    gray2 = cv2.cvtColor(img2_u8, cv2.COLOR_RGB2GRAY) if img2_u8.ndim == 3 else img2_u8.copy()
 
-    print("K1 (camera 1 intrinsics):\n", K1)
-    print("K2 (camera 2 intrinsics):\n", K2)
+    kp1, kp2, good_matches = get_matches_sift(gray1, gray2)
 
-    # 3) FEATURE MATCHING (img1 vs img2) 
-    if img1_u8.ndim == 3:
-        gray1 = cv2.cvtColor(img1_u8, cv2.COLOR_RGB2GRAY)
-    else:
-        gray1 = img1_u8.copy()
-
-    if img2_u8.ndim == 3:
-        gray2 = cv2.cvtColor(img2_u8, cv2.COLOR_RGB2GRAY)
-    else:
-        gray2 = img2_u8.copy()
-
-    print("gray1 shape:", gray1.shape)
-    print("gray2 shape:", gray2.shape)
-
-    kp1, kp2, good_matches = get_matches_sift(gray1, gray2, max_matches=500)
-
-    # 4) BUILD 3D–2D CORRESPONDENCES ==========================
+    # 4) BUILD 3D-2D CORRESPONDENCES
+    print("\n[4] Building 3D-2D correspondences...")
     world_points = []
     image_points2 = []
 
     for m in good_matches:
-        u1_pt, v1_pt = kp1[m.queryIdx].pt  # float (u,v) in img1
-        u2_pt, v2_pt = kp2[m.trainIdx].pt  # float (u,v) in img2
+        u1_pt, v1_pt = kp1[m.queryIdx].pt
+        u2_pt, v2_pt = kp2[m.trainIdx].pt
 
         col = int(round(u1_pt))
         row = int(round(v1_pt))
@@ -267,121 +333,169 @@ def main():
     world_points = np.array(world_points, dtype=np.float64)
     image_points2 = np.array(image_points2, dtype=np.float64)
 
-    print(f"Number of valid 3D–2D correspondences: {world_points.shape[0]}")
+    print(f"  Valid 3D-2D correspondences: {world_points.shape[0]}")
+
     if world_points.shape[0] < 6:
-        raise RuntimeError("Not enough correspondences for DLT (need >= 6).")
+        raise RuntimeError(f"Insufficient correspondences")
 
-    # 5) DLT: ESTIMATE P2 AND DECOMPOSE VIA QR ================
-    P2 = dlt_calibration(world_points, image_points2)
-    print("P2 (camera 2 projection via DLT):\n", P2)
+    # 5) RANSAC TO IDENTIFY INLIERS
+    print("\n[5] Running RANSAC...")
+    success, rvec, tvec, inliers = cv2.solvePnPRansac(
+        world_points, image_points2, K2, None,
+        iterationsCount=1000, reprojectionError=8.0, confidence=0.99
+    )
 
+    if not success or inliers is None:
+        raise RuntimeError("RANSAC failed")
+
+    inlier_mask = np.zeros(len(world_points), dtype=bool)
+    inlier_mask[inliers.flatten()] = True
+    
+    print(f"  RANSAC inliers: {len(inliers)}/{len(world_points)}")
+
+    visualize_matches(img1_u8, img2_u8, kp1, kp2, 
+                      [good_matches[i] for i in range(len(good_matches)) if i < len(inlier_mask)],
+                      inlier_mask, 'matches_with_inliers.png')
+
+    # 6) DLT ON INLIERS
+    print("\n[6] Running DLT calibration on inliers...")
+    world_points_inliers = world_points[inlier_mask]
+    image_points2_inliers = image_points2[inlier_mask]
+
+    P2 = dlt_calibration(world_points_inliers, image_points2_inliers)
+
+    # 7) QR DECOMPOSITION
+    print("\n[7] Decomposing P2 with QR...")
     K2_est, R, t = decompose_P(P2)
 
-    print("K2_est (from DLT + QR):\n", K2_est)
-    print("R (camera 2 wrt world = cam1):\n", R)
-    print("t (camera 2 wrt world = cam1):\n", t)
-    print("R^T R (should be ~I):\n", R.T @ R)
-    print("det(R) (should be ~1):", np.linalg.det(R))
+    print("  Estimated K2:")
+    print(f"    {K2_est}")
+    print("\n  Rotation R:")
+    print(f"    {R}")
+    print("\n  Translation t:")
+    print(f"    {t}")
+    print(f"\n  det(R) = {np.linalg.det(R):.6f}")
 
-    # 6) REPROJECTION ERROR ===================================
-    ones_col = np.ones((world_points.shape[0], 1))
-    WP_h = np.hstack([world_points, ones_col])   # Nx4
-    proj = (P2 @ WP_h.T).T                       # Nx3
+    
+
+    # 8) REPROJECTION ERROR
+    print("\n[8] Computing reprojection error...")
+    ones_col = np.ones((world_points_inliers.shape[0], 1))
+    WP_h = np.hstack([world_points_inliers, ones_col])
+    proj = (P2 @ WP_h.T).T
     proj = proj / proj[:, 2:3]
     reproj2D = proj[:, :2]
-    err = np.linalg.norm(reproj2D - image_points2, axis=1)
-    print(f"Mean reprojection error (all DLT points): {err.mean():.3f} px")
-    print(f"Median reprojection error (all DLT points): {np.median(err):.3f} px")
 
-    # 7) BUILD COLOURED POINT CLOUD ===========================
-    # Intrinsics of camera 2 (you can use K2 or K2_est; here K2)
-    fx2e, fy2e = K2[0, 0], K2[1, 1]
-    cx2e, cy2e = K2[0, 2], K2[1, 2]
+    errors = np.linalg.norm(reproj2D - image_points2_inliers, axis=1)
+    print(f"  Mean: {errors.mean():.3f} px, Median: {np.median(errors):.3f} px")
 
-    # Grayscale version of img1 for default colour
-    if img1_u8.ndim == 3:
-        img1_gray = cv2.cvtColor(img1_u8, cv2.COLOR_RGB2GRAY)
-    else:
-        img1_gray = img1_u8.copy()
+    # 9) BUILD POINT CLOUD - COLOR BY MATCHING CAM2 3D POINTS
+    print("\n[9] Building point cloud with depth-based coloring...")
 
-    H1, W1 = depth1.shape
-    H2, W2 = img2_u8.shape[:2]
+    # Get depth for camera 2
+    depth2 = np.asarray(cam2.depth, dtype=np.float64)
+    print(f"  Depth 2: {depth2.shape}")
 
-    # Ensure img2 is RGB
     img2_rgb = img2_u8.copy()
     if img2_rgb.ndim == 2:
         img2_rgb = cv2.cvtColor(img2_rgb, cv2.COLOR_GRAY2RGB)
 
-    # Subsampling step
-    step = 1  # increase to 2,4,8 if too dense
+    img1_gray = cv2.cvtColor(img1_u8, cv2.COLOR_RGB2GRAY) if img1_u8.ndim == 3 else img1_u8.copy()
 
-    # Pixel grid in img1
-    xGrid, yGrid = np.meshgrid(np.arange(0, W1, step),
-                            np.arange(0, H1, step))
+    # Step 1: Build dense point cloud from camera 1 (grayscale)
+    print("  Building grayscale point cloud from camera 1...")
+    step = 1
+    xGrid, yGrid = np.meshgrid(np.arange(0, W1, step), np.arange(0, H1, step))
     u_all = xGrid.ravel().astype(np.int32)
     v_all = yGrid.ravel().astype(np.int32)
-
-    # Depth values sampled with same step
     z_all = depth1[::step, ::step].ravel().astype(np.float64)
 
-    # Valid depth mask
     mask3d = np.isfinite(z_all) & (z_all > 0)
+    u1_all = u_all[mask3d]
+    v1_all = v_all[mask3d]
+    z_all = z_all[mask3d]
 
-    u1_valid = u_all[mask3d]
-    v1_valid = v_all[mask3d]
-    z = z_all[mask3d]
+    # Compute 3D points in camera 1 coordinate system
+    X_all = (u1_all - cx1) * z_all / fx1
+    Y_all = (v1_all - cy1) * z_all / fy1
+    Z_all = z_all
+    pts_world = np.stack([X_all, Y_all, Z_all], axis=1)
 
-    # 3D points in world = cam1 frame
-    X = (u1_valid - cx1) * z / fx1
-    Y = (v1_valid - cy1) * z / fy1
-    Z = z
-    pts_world_valid = np.stack([X, Y, Z], axis=1)   # N x 3
+    # Initialize with grayscale colors
+    colors = np.zeros((len(pts_world), 3), dtype=np.uint8)
+    for i in range(len(pts_world)):
+        g = img1_gray[v1_all[i], u1_all[i]]
+        colors[i] = [g, g, g]
 
-    # Transform to camera 2 frame
-    pts_cam2 = (R @ pts_world_valid.T + t.reshape(3, 1)).T
-    X2c = pts_cam2[:, 0]
-    Y2c = pts_cam2[:, 1]
-    Z2c = pts_cam2[:, 2]
+    print(f"  Total 3D points from camera 1: {len(pts_world)}")
 
-    # Project into img2
-    u2 = fx2e * (X2c / Z2c) + cx2e
-    v2 = fy2e * (Y2c / Z2c) + cy2e
+    # Step 2: Build spatial index (KD-tree) for efficient nearest-neighbor queries
+    from scipy.spatial import cKDTree
+    tree = cKDTree(pts_world)
 
-    # Visibility in cam2 + inside img2
-    front = Z2c > 0
-    inside = (u2 >= 0) & (u2 < W2) & (v2 >= 0) & (v2 < H2)
-    valid_color = front & inside
+    # Step 3: For each pixel in camera 2 with valid depth, compute 3D position and find matches
+    print("  Processing camera 2 pixels with depth...")
+    THRESHOLD = 0.05  # Distance threshold in 3D space (meters) - adjust based on scene
 
-    # ---- COLORS ----
-    N_pts = pts_world_valid.shape[0]
-    colors = np.zeros((N_pts, 3), dtype=np.uint8)
+    colored_count = 0
+    step2 = 1  # Sample every N pixels (use 1 for all pixels)
 
-    # 1) default colour: GREY from img1 for all 3D points
-    for i in range(N_pts):
-        g = img1_gray[v1_valid[i], u1_valid[i]]
-        colors[i, :] = (g, g, g)
+    for v2 in range(0, H2, step2):
+        for u2 in range(0, W2, step2):
+            # Get depth for this pixel
+            z2 = depth2[v2, u2]
+            
+            # Skip invalid depth
+            if not np.isfinite(z2) or z2 <= 0:
+                continue
+            
+            # Compute 3D point in camera 2's coordinate system
+            X2 = (u2 - cx2) * z2 / fx2
+            Y2 = (v2 - cy2) * z2 / fy2
+            Z2 = z2
+            pt_cam2 = np.array([X2, Y2, Z2])
+            
+            # Transform to camera 1's coordinate system
+            pt_cam1 = R.T @ (pt_cam2 - t)
+            
+            # Find closest point in point cloud
+            dist, idx = tree.query(pt_cam1, k=1)
+            
+            if dist < THRESHOLD:
+                # Color this point with camera 2's color
+                colors[idx] = img2_rgb[v2, u2]
+                colored_count += 1
 
-    # 2) override colour with img2 where projection is valid
-    u2i = np.round(u2[valid_color]).astype(np.int32)
-    v2i = np.round(v2[valid_color]).astype(np.int32)
-    u2i = np.clip(u2i, 0, W2 - 1)
-    v2i = np.clip(v2i, 0, H2 - 1)
+    print(f"  Points colored from camera 2: {colored_count} ({100*colored_count/len(pts_world):.1f}%)")
+    print(f"  Points remaining grayscale: {len(pts_world) - colored_count}")
 
-    idxs = np.where(valid_color)[0]
-    for k, idx in enumerate(idxs):
-        uu = u2i[k]
-        vv = v2i[k]
-        colors[idx, :] = img2_rgb[vv, uu, :]
-
-    # ---- POINT CLOUD ----
+    # Create point cloud
     pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(pts_world_valid.astype(np.float64))
+    pcd.points = o3d.utility.Vector3dVector(pts_world)
     pcd.colors = o3d.utility.Vector3dVector(colors.astype(np.float32) / 255.0)
 
+    # Camera visualizations
+    cam1_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.3, origin=[0, 0, 0])
+    C2 = -R.T @ t
+    cam2_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.3, origin=C2)
+    cam2_frame.rotate(R.T, center=C2)
+
+    frustum1 = create_camera_frustum(K1, np.eye(3), np.zeros(3), scale=0.3, color=[1, 0, 0])
+    frustum2 = create_camera_frustum(K2, R, t, scale=0.3, color=[0, 0, 1])
 
     o3d.io.write_point_cloud("point_cloud_office.ply", pcd)
-    print("Saved point cloud to point_cloud_office.ply")
+    print(f"\n  Saved to point_cloud_office.ply")
 
+    print("\n[10] Visualizing...")
+    print("  Red = Camera 1")
+    print("  Blue = Camera 2")
+    print("  Gray regions = Only camera 1")
+    print("  Color regions = Visible in both (matched)")
+    o3d.visualization.draw_geometries(
+        [pcd, cam1_frame, cam2_frame, frustum1, frustum2],
+        window_name="Point Cloud with Camera Poses",
+        width=1024, height=768
+    )
 
 if __name__ == "__main__":
     main()

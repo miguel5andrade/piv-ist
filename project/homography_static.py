@@ -196,7 +196,7 @@ def visualize_matches(img1_rgb, img2_rgb, kp1, kp2, matches, inlier_mask=None, f
 
 
 def main():
-    im1 = cv.imread('dataset/aviao/20251028_165814.jpg')
+    im1 = cv.imread('dataset/aviao/20251028_165836.jpg')
     im2 = cv.imread('dataset/aviao/ref.jpg') # referencia
 
     gray1 = cv.cvtColor(im1, cv.COLOR_BGR2GRAY)

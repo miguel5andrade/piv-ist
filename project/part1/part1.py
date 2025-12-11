@@ -8,7 +8,7 @@ from PIL import Image
 
 
 import cv2 as cv            #TODO REMOVE LATER
-COMPARE = False             #TODO REMOVE LATER
+COMPARE = True             #TODO REMOVE LATER
 
 def part1(path_to_refimg, path_images_dir, path_feature_dir, path_output_dir):
 
@@ -43,6 +43,8 @@ def part1(path_to_refimg, path_images_dir, path_feature_dir, path_output_dir):
 
                 h1, w1 = im1.shape[:2]
                 best_inliers = ransac_homography(matched_img_kp, matched_ref_kp, iterations=k, threshold=0.01*h1) # thresold = 1% of the image size
+
+                #TODO decidir se é possivel homografia pelo numero de inliers? poucos inliners -> provalvelmente a referencia não aparece na imagem 
 
                 inlier_mask = np.zeros(len(matched_ref_kp), dtype=bool)
                 inlier_mask[best_inliers] = True
@@ -99,6 +101,7 @@ def retrieve_keypoints(fname, path_feature_dir):
     
     return keypoints_xy, descriptors
 
+#TODO experimentar com brute force
 def find_matches_flann(des1, des2, ratio_threshold=0.75):
 
     if des1 is None or des2 is None or len(des1) < 2 or len(des2) < 2:
@@ -108,7 +111,7 @@ def find_matches_flann(des1, des2, ratio_threshold=0.75):
     flann = FLANN()
 
     # Build index on des2 and find 2 nearest neighbors for each descriptor in des1
-    indices, distances = flann.nn(des2, des1, 2, algorithm='kdtree', trees=5, checks=50)
+    indices, distances = flann.nn(des2, des1, 2, algorithm='kdtree', trees=30, checks=500)
     
     # Apply Lowe's ratio test
     mask = distances[:, 0] < ratio_threshold * distances[:, 1]

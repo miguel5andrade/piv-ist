@@ -53,7 +53,7 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 depth_path = os.path.join(path_images_dir, f"{base_name}.mat")
                 depth_data = sio.loadmat(depth_path)
                 img_depth = depth_data['depth']
-                K = ref_depth_data['K']
+                K = depth_data['K']
                 
 
                 if COMPARE:
@@ -68,8 +68,10 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 img_keypoints_3d, img_valid_mask = backproject_to_3d(img_keypoints_xy, img_depth, K)
 
                 # Find matches
+
                 idx1, idx2, distances = find_matches_flann(ref_descriptors, img_descriptors, 0.50)
 
+                print(f"Number of matches by SIFT: {len(idx1)}")
                 # Filter matches to only include those with valid 3D coordinates
                 valid_matches = ref_valid_mask[idx1] & img_valid_mask[idx2]
                 idx1 = idx1[valid_matches]
@@ -233,16 +235,17 @@ def compute_procrustes(points_src, points_dst):
 
   
     U, S, Vt = np.linalg.svd(points_src_centered.T.dot(points_dst_centered))
+    V = Vt.T
 
     normalizer = np.array([[1, 0, 0], 
                           [0, 1, 0],
-                          [0, 0, np.linalg.det(U.dot(Vt))]])
+                          [0, 0, np.linalg.det(V.dot(U.T))]])
 
-    R = (U.dot(normalizer)).dot(Vt)
+    R = (V.dot(normalizer)).dot(U.T)
 
 
-    # Compute translation: t = mean_dst - R @ mean_src
-    t = mean_dst.T - R @ mean_src.T  # (3, 1)
+    # Compute translation: 
+    t = mean_dst.T - R.dot(mean_src.T)  # (3, 1)
 
     return R, t
 

@@ -32,7 +32,7 @@ def part1(path_to_refimg, path_images_dir, path_feature_dir, path_output_dir):
                 img_keypoints_xy, img_descriptors = retrieve_keypoints(fname, path_feature_dir)
 
 
-                idx1, idx2, distances = find_matches_flann(ref_descriptors, img_descriptors, 0.70)
+                idx1, idx2, distances = find_matches_flann(ref_descriptors, img_descriptors, 0.50)
 
                 # Get matched keypoint coordinates
                 matched_ref_kp = ref_keypoints_xy[idx1]
@@ -137,7 +137,7 @@ def ransac_homography(pts1, pts2, threshold = 1.0, iterations = 1000):
     for i in range(iterations):
 
         #select random set of 4 points
-        idx =  random.sample(range(0, len(pts1)), 6)
+        idx =  random.sample(range(0, len(pts1)), 4)
         pts1_sample = pts1[idx]
         pts2_sample = pts2[idx]
 

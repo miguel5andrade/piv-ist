@@ -216,36 +216,40 @@ def apply_transformation(pts, R, t):
     return transformed                                # (N, 3)
 
 
+# points_img and points_ref are (N, 3)
+#
+def compute_procrustes(points_img, points_ref):
 
-def compute_procrustes(points_src, points_dst):
+    assert points_img.shape == points_ref.shape and points_img.shape[0] >= 6, "At least 6 point correspondences are required."
 
-    assert points_src.shape == points_dst.shape and points_src.shape[0] >= 6, "At least 6 point correspondences are required."
-
+    #points_img and points_ref are (N, 3), first lets convert them to (3,N) to use the professor's notation
+    points_img = points_img.T #(3,N) 
+    points_ref = points_ref.T # (3,N) 
 
     # Center the points
     
     # compute mean  
-    # Points are (N, 3), compute centroids
-    mean_src = np.mean(points_src, axis=0, keepdims=True)  # (1, 3)
-    mean_dst = np.mean(points_dst, axis=0, keepdims=True)  # (1, 3)
+    # Points are (3, N), compute centroids
+    mean_img = np.mean(points_img, axis=1, keepdims=True)  # (3, 1)
+    mean_ref = np.mean(points_ref, axis=1, keepdims=True)  # (3, 1)
     
     # Center the points
-    points_src_centered = points_src - mean_src  # (N, 3)
-    points_dst_centered = points_dst - mean_dst  # (N, 3)
+    points_img_centered = points_img - mean_img  # (3, N)
+    points_ref_centered = points_ref - mean_ref  # (3, N)
 
   
-    U, S, Vt = np.linalg.svd(points_src_centered.T.dot(points_dst_centered))
-    V = Vt.T
+    U, S, Vt = np.linalg.svd(points_ref_centered.dot(points_img_centered.T))
 
     normalizer = np.array([[1, 0, 0], 
                           [0, 1, 0],
-                          [0, 0, np.linalg.det(V.dot(U.T))]])
+                          [0, 0, np.linalg.det(U.dot(Vt))]])
 
-    R = (V.dot(normalizer)).dot(U.T)
+    # R = U normalizer Vt
+    R = (U.dot(normalizer)).dot(Vt) # (3,3)
 
 
-    # Compute translation: 
-    t = mean_dst.T - R.dot(mean_src.T)  # (3, 1)
+    # Compute translation
+    t = mean_ref - R.dot(mean_img)  # (3, 1)
 
     return R, t
 

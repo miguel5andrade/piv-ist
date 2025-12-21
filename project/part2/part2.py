@@ -31,6 +31,9 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
     ref_depth = ref_depth_data['depth']
     K = ref_depth_data['K']
 
+    print("Camera Intrinsics K for REFERENCE:")
+    print(K)
+
     # Backproject keypoints to 3D for matching
     ref_keypoints_3d, ref_valid_mask = backproject_to_3d(ref_keypoints_xy, ref_depth, K)
 
@@ -54,7 +57,9 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 depth_data = sio.loadmat(depth_path)
                 img_depth = depth_data['depth']
                 K = depth_data['K']
-                
+
+                print(f"\nCamera Intrinsics K for {fname}:")
+                print(K)
 
                 if COMPARE:
                     # Load current RGB image
@@ -91,8 +96,11 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 k = math.ceil((math.log(1-0.999)) / math.log(1- 0.5**6))
                
 
+                print(img_depth)
+
+
                 best_inliers = ransac_procrustes(matched_img_3d, matched_ref_3d, 
-                                                 iterations=k, threshold=3)
+                                                 iterations=k, threshold=0.05)
 
                 inlier_mask = np.zeros(len(matched_ref_3d), dtype=bool)
                 inlier_mask[best_inliers] = True
@@ -113,7 +121,6 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
 
                 
             
-
                 # Compute final Procrustes with inliers
                 R, t = compute_procrustes(pts_img_inliers, pts_ref_inliers)
 
@@ -127,9 +134,16 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 print(f"Saved transform to {transform_filename}")
                 
                 # Visualization if COMPARE is True
-                if COMPARE:
-                    show_two_clouds(ref_full_cloud, ref_colors, img_full_cloud, img_colors, R, t)
+
+                #TODO CALCULAR ITERATIONS
                 
+                ransac_plane_image, inliers_plane = ransac_plane(pts_img_inliers, threshold=0.01, iterations=100)
+
+                dominant_plane = compute_plane(pts_img_inliers[inliers_plane]) # normal, d                
+
+                if COMPARE:
+                    show_two_clouds(ref_full_cloud, ref_colors, img_full_cloud, img_colors, R, t, plane_params=dominant_plane)
+
                 print("---")
                
             except Exception as e:
@@ -285,22 +299,77 @@ def backproject_to_3d(keypoints_2d, depth_map, K):
     return points_3d, valid_mask
 
 
+def compute_plane(points):
+    
+    # Fit plane ax + by + cz + d = 0 to points using SVD
+    centroid = np.mean(points, axis=0)
+    centered_points = points - centroid
+    _, _, vh = np.linalg.svd(centered_points)
+    normal = vh[-1, :]  # Normal vector is last row of V^T
+    d = -normal.dot(centroid)
+    return normal, d # d is the offset
+
+
+def ransac_plane(points, threshold=0.01, iterations=1000):
+    best_inliers = []
+    best_plane = None
+
+    for _ in range(iterations):
+        # Randomly sample 3 points to define a plane
+        sample_indices = random.sample(range(points.shape[0]), 3)
+        sample_points = points[sample_indices]
+        
+        normal, d = compute_plane(sample_points)
+        
+        # Compute distances of all points to the plane
+        distances = np.abs(points.dot(normal) + d) / np.linalg.norm(normal)
+        
+        # Identify inliers
+        inliers = np.where(distances < threshold)[0]
+        
+        if len(inliers) > len(best_inliers):
+            best_inliers = inliers
+            best_plane = (normal, d)
+    
+    return best_plane, best_inliers
+
 
 #TODO REMOVE LATER
 import open3d as o3d
 import numpy as np
 
-def show_two_clouds(pts_ref, colors_ref, pts_img, colors_img, R, t): #TODO REMOVE LATER
+def show_two_clouds(pts_ref, colors_ref, pts_img, colors_img, R, t, plane_params=None):
+    geometries = []
+    
+    # Reference Cloud
     pcd_ref = o3d.geometry.PointCloud()
     pcd_ref.points = o3d.utility.Vector3dVector(pts_ref)
     pcd_ref.colors = o3d.utility.Vector3dVector(colors_ref / 255.0)
+    geometries.append(pcd_ref)
 
+    # Image Cloud (Transformed)
     pts_img_transformed = apply_transformation(pts_img, R, t)
     pcd_img = o3d.geometry.PointCloud()
     pcd_img.points = o3d.utility.Vector3dVector(pts_img_transformed)
     pcd_img.colors = o3d.utility.Vector3dVector(colors_img / 255.0)
+    geometries.append(pcd_img)
 
-    o3d.visualization.draw_geometries([pcd_ref, pcd_img])
+    # Plane Visualization (Optional)
+    if plane_params is not None:
+        normal, d = plane_params
+        # Create plane in original Image frame
+        plane_mesh = create_plane_mesh(normal, d, size=2.5, color=[1, 0, 0]) # Red Plane
+        
+        # Transform plane to match the aligned Image cloud
+        # Construct 4x4 transform matrix
+        T = np.eye(4)
+        T[:3, :3] = R
+        T[:3, 3] = t.flatten()
+        plane_mesh.transform(T)
+        
+        geometries.append(plane_mesh)
+
+    o3d.visualization.draw_geometries(geometries)
 
 
 
@@ -360,7 +429,7 @@ import numpy as np
 def draw_image_matches(ref_img_rgb, img_rgb, ref_kp_xy, img_kp_xy, idx1, idx2, inlier_mask=None):
     ref_img = ref_img_rgb.copy()
     img = img_rgb.copy()
-
+    
     # Convert to BGR for OpenCV display
     if ref_img.shape[2] == 3:
         ref_img = cv.cvtColor(ref_img, cv.COLOR_RGB2BGR)
@@ -391,3 +460,36 @@ def draw_image_matches(ref_img_rgb, img_rgb, ref_kp_xy, img_kp_xy, idx1, idx2, i
     cv.imshow("Inliers in Green", canvas)
     cv.waitKey(0)
     cv.destroyAllWindows()
+
+def create_plane_mesh(normal, d, size=1.0, color=[1, 0, 0]):
+    """Creates a flat square mesh representing the plane equation ax+by+cz+d=0"""
+    # 1. Create a flat quad (box with negligible thickness)
+    mesh = o3d.geometry.TriangleMesh.create_box(width=size, height=size, depth=0.00005)
+    mesh.compute_vertex_normals()
+    mesh.paint_uniform_color(color)
+    
+    # 2. Center the mesh at the origin
+    mesh.translate(np.array([-size/2, -size/2, 0]))
+    
+    # 3. Compute rotation to align Z-axis (0,0,1) with the plane normal
+    z_axis = np.array([0, 0, 1])
+    n_norm = normal / np.linalg.norm(normal)
+    
+    # Axis-Angle rotation
+    axis = np.cross(z_axis, n_norm)
+    angle = np.arccos(np.dot(z_axis, n_norm))
+    
+    if np.linalg.norm(axis) > 1e-6:
+        axis = axis / np.linalg.norm(axis)
+        # Create rotation matrix (Rodrigues formula equivalent in Open3D)
+        R_plane = mesh.get_rotation_matrix_from_axis_angle(axis * angle)
+        mesh.rotate(R_plane, center=(0,0,0))
+    elif np.dot(z_axis, n_norm) < 0:
+        # Normal is pointing down (0,0,-1), flip 180
+        mesh.rotate(np.diag([1, -1, -1]), center=(0,0,0))
+
+    # 4. Translate to the plane's position (closest point to origin is -d * n)
+    offset = -d * n_norm
+    mesh.translate(offset)
+    
+    return mesh

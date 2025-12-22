@@ -31,8 +31,6 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
     ref_depth = ref_depth_data['depth']
     K = ref_depth_data['K']
 
-    print("Camera Intrinsics K for REFERENCE:")
-    print(K)
 
     # Backproject keypoints to 3D for matching
     ref_keypoints_3d, ref_valid_mask = backproject_to_3d(ref_keypoints_xy, ref_depth, K)
@@ -48,6 +46,7 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
     for fname in os.listdir(path_images_dir):
         if fname.lower().endswith(exts):
             try:
+                print(f"--------Processing {fname}-------------")
                 # Extract keypoints for current image
                 img_keypoints_xy, img_descriptors = retrieve_keypoints(fname, path_feature_dir)
                 
@@ -58,8 +57,7 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 img_depth = depth_data['depth']
                 K = depth_data['K']
 
-                print(f"\nCamera Intrinsics K for {fname}:")
-                print(K)
+                
 
                 if COMPARE:
                     # Load current RGB image
@@ -75,7 +73,7 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 # Find matches
 
                 idx1, idx2, distances = find_matches_flann(ref_descriptors, img_descriptors, 0.50)
-
+                
                 print(f"Number of matches by SIFT: {len(idx1)}")
                 # Filter matches to only include those with valid 3D coordinates
                 valid_matches = ref_valid_mask[idx1] & img_valid_mask[idx2]
@@ -94,13 +92,10 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
 
                 # RANSAC with 3D points
                 k = math.ceil((math.log(1-0.999)) / math.log(1- 0.5**6))
-               
-
-                print(img_depth)
 
 
                 best_inliers = ransac_procrustes(matched_img_3d, matched_ref_3d, 
-                                                 iterations=k, threshold=0.05)
+                                                 iterations=k, threshold=0.15)
 
                 inlier_mask = np.zeros(len(matched_ref_3d), dtype=bool)
                 inlier_mask[best_inliers] = True
@@ -108,7 +103,7 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 pts_ref_inliers = matched_ref_3d[inlier_mask]
                 pts_img_inliers = matched_img_3d[inlier_mask]
 
-                print(f"\n{fname} - Number of inliers: {len(pts_ref_inliers)}")
+                print(f"\n{fname} - Number of RANSAC inliers: {len(pts_ref_inliers)}")
 
                 if COMPARE:
                     # ref_rgb and img_rgb already loaded when COMPARE is True
@@ -133,13 +128,15 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 sio.savemat(transform_path, {"R": R, "T": t})
                 print(f"Saved transform to {transform_filename}")
                 
-                # Visualization if COMPARE is True
+               
 
                 #TODO CALCULAR ITERATIONS
                 
                 ransac_plane_image, inliers_plane = ransac_plane(pts_img_inliers, threshold=0.01, iterations=100)
 
-                dominant_plane = compute_plane(pts_img_inliers[inliers_plane]) # normal, d                
+                dominant_plane = compute_plane(pts_img_inliers[inliers_plane]) # normal, d     
+
+                print("Dominant plane: " + str(dominant_plane))           
 
                 if COMPARE:
                     show_two_clouds(ref_full_cloud, ref_colors, img_full_cloud, img_colors, R, t, plane_params=dominant_plane)

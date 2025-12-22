@@ -58,7 +58,11 @@ if __name__ == "__main__":
     parser.add_argument("ref_img_dir", help="Path to reference image")           # path_to_refimg
     parser.add_argument("images_dir", help="Path to folder containing images")  # path_images_dir
     parser.add_argument("output_dir", help="Path to output folder")             # path_output_dir
-    parser.add_argument("feature_dir", help="Path to folder for feature files") # path_feature_dir
+    parser.add_argument(
+        "--feature_dir",
+        default="features",  
+        help="Path to folder for feature files (default: features)"
+    )
 
     args = parser.parse_args()
 

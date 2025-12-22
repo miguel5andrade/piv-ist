@@ -5,11 +5,8 @@ import scipy.io as sio
 from pyflann import FLANN
 import random
 import math
-from PIL import Image
 
 
-
-COMPARE = True             #TODO REMOVE LATER
 
 
 
@@ -35,13 +32,6 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
     # Backproject keypoints to 3D for matching
     ref_keypoints_3d, ref_valid_mask = backproject_to_3d(ref_keypoints_xy, ref_depth, K)
 
-    # Load reference RGB image
-    if COMPARE: #TODO REMOVE LATER
-        ref_rgb_path = os.path.join(path_to_refimg_dir, ref_fname)
-        ref_rgb = np.array(Image.open(ref_rgb_path))
-        
-        # Backproject ALL reference pixels to 3D (full point cloud with colors)
-        ref_full_cloud, ref_colors = depth_to_point_cloud_with_color(ref_depth, ref_rgb, K)
 
     for fname in os.listdir(path_images_dir):
         if fname.lower().endswith(exts):
@@ -52,20 +42,13 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 
                 # Load depth map for current image
                 base_name = os.path.splitext(fname)[0]
+                seq_number = base_name.split("_")[1] #base_name is frame_NNNN, seq_number will have NNNN
                 depth_path = os.path.join(path_images_dir, f"{base_name}.mat")
                 depth_data = sio.loadmat(depth_path)
                 img_depth = depth_data['depth']
                 K = depth_data['K']
 
                 
-
-                if COMPARE:
-                    # Load current RGB image
-                    img_rgb_path = os.path.join(path_images_dir, fname)
-                    img_rgb = np.array(Image.open(img_rgb_path))
-                    
-                    # Backproject ALL current image pixels to 3D (full point cloud with colors)
-                    img_full_cloud, img_colors = depth_to_point_cloud_with_color(img_depth, img_rgb, K)
                 
                 # Backproject keypoints to 3D for matching
                 img_keypoints_3d, img_valid_mask = backproject_to_3d(img_keypoints_xy, img_depth, K)
@@ -95,7 +78,7 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
 
 
                 best_inliers = ransac_procrustes(matched_img_3d, matched_ref_3d, 
-                                                 iterations=k, threshold=0.15)
+                                                 iterations=k, threshold=0.15) #15cm of threshold
 
                 inlier_mask = np.zeros(len(matched_ref_3d), dtype=bool)
                 inlier_mask[best_inliers] = True
@@ -104,15 +87,6 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
                 pts_img_inliers = matched_img_3d[inlier_mask]
 
                 print(f"\n{fname} - Number of RANSAC inliers: {len(pts_ref_inliers)}")
-
-                if COMPARE:
-                    # ref_rgb and img_rgb already loaded when COMPARE is True
-                    draw_image_matches(
-                        ref_rgb, img_rgb,
-                        ref_keypoints_xy, img_keypoints_xy,
-                        idx1, idx2,
-                        inlier_mask=inlier_mask
-                    )
 
                 
             
@@ -123,14 +97,12 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
 
                 # Save transformation
                 os.makedirs(path_output_dir, exist_ok=True)
-                transform_filename = f"transform_{base_name}.mat"
+                transform_filename = f"transform_{seq_number}.mat"
                 transform_path = os.path.join(path_output_dir, transform_filename)
                 sio.savemat(transform_path, {"R": R, "T": t})
                 print(f"Saved transform to {transform_filename}")
                 
                
-
-                #TODO CALCULAR ITERATIONS
                 
                 ransac_plane_image, inliers_plane = ransac_plane(pts_img_inliers, threshold=0.01, iterations=100)
 
@@ -138,10 +110,6 @@ def part2(path_to_refimg_dir, path_images_dir, path_output_dir, path_feature_dir
 
                 print("Dominant plane: " + str(dominant_plane))           
 
-                if COMPARE:
-                    show_two_clouds(ref_full_cloud, ref_colors, img_full_cloud, img_colors, R, t, plane_params=dominant_plane)
-
-                print("---")
                
             except Exception as e:
                 print(f"Failed to process {fname}: {e}")
@@ -330,163 +298,3 @@ def ransac_plane(points, threshold=0.01, iterations=1000):
     
     return best_plane, best_inliers
 
-
-#TODO REMOVE LATER
-import open3d as o3d
-import numpy as np
-
-def show_two_clouds(pts_ref, colors_ref, pts_img, colors_img, R, t, plane_params=None):
-    geometries = []
-    
-    # Reference Cloud
-    pcd_ref = o3d.geometry.PointCloud()
-    pcd_ref.points = o3d.utility.Vector3dVector(pts_ref)
-    pcd_ref.colors = o3d.utility.Vector3dVector(colors_ref / 255.0)
-    geometries.append(pcd_ref)
-
-    # Image Cloud (Transformed)
-    pts_img_transformed = apply_transformation(pts_img, R, t)
-    pcd_img = o3d.geometry.PointCloud()
-    pcd_img.points = o3d.utility.Vector3dVector(pts_img_transformed)
-    pcd_img.colors = o3d.utility.Vector3dVector(colors_img / 255.0)
-    geometries.append(pcd_img)
-
-    # Plane Visualization (Optional)
-    if plane_params is not None:
-        normal, d = plane_params
-        # Create plane in original Image frame
-        plane_mesh = create_plane_mesh(normal, d, size=2.5, color=[1, 0, 0]) # Red Plane
-        
-        # Transform plane to match the aligned Image cloud
-        # Construct 4x4 transform matrix
-        T = np.eye(4)
-        T[:3, :3] = R
-        T[:3, 3] = t.flatten()
-        plane_mesh.transform(T)
-        
-        geometries.append(plane_mesh)
-
-    o3d.visualization.draw_geometries(geometries)
-
-
-
-#TODO REMOVE LATER
-def depth_to_point_cloud_with_color(depth_map, rgb_image, K):
-    """
-    Convert entire depth map to 3D point cloud with RGB colors.
-    
-    Args:
-        depth_map: (H, W) depth image
-        rgb_image: (H, W, 3) RGB image
-        K: (3, 3) camera intrinsic matrix
-    
-    Returns:
-        points_3d: (N, 3) array of 3D points with valid depth
-        colors: (N, 3) array of RGB colors (values 0-255)
-    """
-    h, w = depth_map.shape
-    fx = K[0, 0]
-    fy = K[1, 1]
-    cx = K[0, 2]
-    cy = K[1, 2]
-    
-    # Create meshgrid of pixel coordinates
-    u, v = np.meshgrid(np.arange(w), np.arange(h))
-    
-    # Flatten
-    u = u.flatten()
-    v = v.flatten()
-    z = depth_map.flatten()
-    
-    # Get RGB colors
-    colors = rgb_image.reshape(-1, 3)
-    
-    # Filter valid depth values
-    valid = (z > 0) & (~np.isnan(z))
-    u = u[valid]
-    v = v[valid]
-    z = z[valid]
-    colors = colors[valid]
-    
-    # Backproject to 3D
-    x = (u - cx) * z / fx
-    y = (v - cy) * z / fy
-    
-    points_3d = np.stack([x, y, z], axis=1)
-    
-    return points_3d, colors
-
-
-
-
-#TODO REMOVE LATER
-import cv2 as cv
-import numpy as np
-
-def draw_image_matches(ref_img_rgb, img_rgb, ref_kp_xy, img_kp_xy, idx1, idx2, inlier_mask=None):
-    ref_img = ref_img_rgb.copy()
-    img = img_rgb.copy()
-    
-    # Convert to BGR for OpenCV display
-    if ref_img.shape[2] == 3:
-        ref_img = cv.cvtColor(ref_img, cv.COLOR_RGB2BGR)
-        img = cv.cvtColor(img, cv.COLOR_RGB2BGR)
-
-    h1, w1 = ref_img.shape[:2]
-    h2, w2 = img.shape[:2]
-    H = max(h1, h2)
-    canvas = np.zeros((H, w1 + w2, 3), dtype=np.uint8)
-    canvas[:h1, :w1] = ref_img
-    canvas[:h2, w1:w1 + w2] = img
-
-    # Default: all matches are green; inliers (if provided) red
-    for i, (i1, i2) in enumerate(zip(idx1, idx2)):
-       
-        if inlier_mask is not None and inlier_mask[i]:
-            color = (0, 255, 0)
-
-            x1, y1 = ref_kp_xy[i1]
-            x2, y2 = img_kp_xy[i2]
-            pt1 = (int(round(x1)), int(round(y1)))
-            pt2 = (int(round(x2)) + w1, int(round(y2)))
-
-            cv.circle(canvas, pt1, 3, color, -1)
-            cv.circle(canvas, pt2, 3, color, -1)
-            cv.line(canvas, pt1, pt2, color, 1)
-
-    cv.imshow("Inliers in Green", canvas)
-    cv.waitKey(0)
-    cv.destroyAllWindows()
-
-def create_plane_mesh(normal, d, size=1.0, color=[1, 0, 0]):
-    """Creates a flat square mesh representing the plane equation ax+by+cz+d=0"""
-    # 1. Create a flat quad (box with negligible thickness)
-    mesh = o3d.geometry.TriangleMesh.create_box(width=size, height=size, depth=0.00005)
-    mesh.compute_vertex_normals()
-    mesh.paint_uniform_color(color)
-    
-    # 2. Center the mesh at the origin
-    mesh.translate(np.array([-size/2, -size/2, 0]))
-    
-    # 3. Compute rotation to align Z-axis (0,0,1) with the plane normal
-    z_axis = np.array([0, 0, 1])
-    n_norm = normal / np.linalg.norm(normal)
-    
-    # Axis-Angle rotation
-    axis = np.cross(z_axis, n_norm)
-    angle = np.arccos(np.dot(z_axis, n_norm))
-    
-    if np.linalg.norm(axis) > 1e-6:
-        axis = axis / np.linalg.norm(axis)
-        # Create rotation matrix (Rodrigues formula equivalent in Open3D)
-        R_plane = mesh.get_rotation_matrix_from_axis_angle(axis * angle)
-        mesh.rotate(R_plane, center=(0,0,0))
-    elif np.dot(z_axis, n_norm) < 0:
-        # Normal is pointing down (0,0,-1), flip 180
-        mesh.rotate(np.diag([1, -1, -1]), center=(0,0,0))
-
-    # 4. Translate to the plane's position (closest point to origin is -d * n)
-    offset = -d * n_norm
-    mesh.translate(offset)
-    
-    return mesh
